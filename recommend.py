@@ -238,8 +238,11 @@ PLOT_KEYWORDS = ("plot", "land", "zameen", "piece", "marla", "kanal")
 def recommend_properties(budget: float = None, city: str = None, area: str = None,
                           bedrooms: int = None, purpose: str = None,
                           amenities: list[str] = None, investment_goals: str = None,
-                          property_category: str = None,
+                          property_category: str = None, property_type: str = None,
                           top_n: int = 5) -> list[dict]:
+    if property_type in ("plot", "commercial"):
+        bedrooms = None  # may linger from an earlier house search
+
     criteria = {
         "budget": budget, "city": city, "area": area, "bedrooms": bedrooms,
         "purpose": purpose, "amenities": amenities, "investment_goals": investment_goals,
@@ -264,7 +267,13 @@ def recommend_properties(budget: float = None, city: str = None, area: str = Non
         if purpose_matched:
             candidates = purpose_matched
 
-    if property_category in ("residential", "commercial"):
+    if property_type:
+        # Falls back to other types when none exist here; the spoken answer
+        # then says so (query_agent._type_caveat).
+        type_matched = [c for c in candidates if c["property_type"] == property_type]
+        if type_matched:
+            candidates = type_matched
+    elif property_category in ("residential", "commercial"):
         wanted_types = RESIDENTIAL_TYPES if property_category == "residential" else COMMERCIAL_TYPES
         category_matched = [c for c in candidates if c["property_type"] in wanted_types]
         if category_matched:

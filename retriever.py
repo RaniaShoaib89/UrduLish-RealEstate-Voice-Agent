@@ -16,6 +16,8 @@ from sqlalchemy import create_engine, text
 import chromadb
 import os
 
+from price_format import format_pkr
+
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://rania:mm1234@localhost:5432/realestate_agent")
 PERSIST_DIR = "./chroma_store"
 CHROMA_COLLECTION = "realestate_knowledge"  # from ingest_chroma.py
@@ -74,6 +76,26 @@ def structured_search(location: str = None, max_price: float = None,
     with engine.connect() as conn:
         result = conn.execute(text(query), params)
         return [dict(row._mapping) for row in result]
+
+
+def get_property_facts(property_id: int) -> str | None:
+    """One listing's exact facts as text, with the price already in crore/lakh."""
+    with engine.connect() as conn:
+        row = conn.execute(text("""
+            SELECT p.title, p.property_type, p.listing_status, p.price, p.rent_per_month,
+                   p.area_sqft, p.bedrooms, p.bathrooms, p.description, l.area_name, l.city, d.name AS developer
+            FROM properties p
+            JOIN locations l ON p.location_id = l.id
+            JOIN developers d ON p.developer_id = d.id
+            WHERE p.id = :id AND p.is_available = TRUE
+        """), {"id": property_id}).mappings().fetchone()
+    if not row:
+        return None
+    price = (f"rent {format_pkr(row['rent_per_month'])} per month" if row["listing_status"] == "rent"
+             else f"price {format_pkr(row['price'])}")
+    return (f"{row['title']} ({row['property_type']}, for {row['listing_status']}), {row['area_name']}, {row['city']}; "
+            f"{price}; {row['area_sqft']} sqft; bedrooms: {row['bedrooms']}; bathrooms: {row['bathrooms']}; "
+            f"developer: {row['developer']}. {row['description']}")
 
 
 # ---------------------------------------------------------------
@@ -168,6 +190,9 @@ def unified_retrieve(user_query: str, property_id: int = None, **structured_filt
     questions hallucinating facts from an unrelated property.
     """
     route = route_query(user_query)
+    if route == "structured" and not any(structured_filters.values()):
+        # Without a filter this would return every listing in arbitrary order.
+        route = "semantic"
     if route == "structured":
         results = structured_search(**structured_filters)
     else:

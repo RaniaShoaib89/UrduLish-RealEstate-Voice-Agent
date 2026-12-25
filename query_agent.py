@@ -39,6 +39,8 @@ def _call_llm_with_retry(**kwargs):
     429 or timeout should degrade gracefully instead of crashing the whole
     /converse request with a 500.
     """
+    # A caller is waiting in silence, so never honour a long "try again in 30s".
+    max_wait_seconds = 5
     last_error = None
     for attempt in range(1, 4):
         try:
@@ -53,7 +55,7 @@ def _call_llm_with_retry(**kwargs):
             match = re.search(r"try again in ([\d.]+)s", message)
             if match:
                 wait_seconds = float(match.group(1)) + 1
-            time.sleep(wait_seconds)
+            time.sleep(min(wait_seconds, max_wait_seconds))
 
     raise last_error
 
@@ -83,6 +85,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences. Use this exa
   "bedrooms": integer or null,
   "purpose": "buy" or "rent" or null,
   "property_category": "residential" or "commercial" or null,
+  "property_type": "house" or "apartment" or "plot" or "commercial" or null,
   "amenities": [list of strings] or [],
   "investment_goals": string or null
 }}
@@ -111,16 +114,15 @@ Rules:
   "فیصل آباد" / "faisal abad" -> "Faisalabad"
 - area: pick the closest match from VALID AREAS. E.g.:
   "جوہر ٹاؤن" / "joher town" / "juhar" / "yohar town" -> "Johar Town"
-  "بحریہ ٹاؤن" / "bahriya" / "bahria" -> best matching Bahria Town entry
+  bare "بحریہ ٹاؤن" / "bahriya" / "bahria" with no phase or precinct -> "Bahria Town"
   "ڈی ایچ اے فیز 6" / "dha phase 6" / "dia phase 6" -> "DHA Phase 6"
   "ڈی ایچ اے فیز 2" / "dha phase 2" -> "DHA Phase 2"
-  bare "dha" / "ڈی ایچ اے" with no phase -> null (never guess a phase)
+  bare "dha" / "ڈی ایچ اے" with no phase -> "DHA" (never guess a phase)
   "گلبرگ" / "gulburg" / "gulberg" -> "Gulberg III"
   "کلفٹن" / "clifton" -> "Clifton Block 5"
   "ایف ٹین" / "f10" / "f 10" -> "F-10 Markaz"
-  IMPORTANT: if the customer says just "DHA" or "Bahria" with no phase or
-  block number, output null for area — never guess a specific phase.
-  Only output a specific area if the phase/block is explicitly stated.
+  IMPORTANT: "DHA" and "Bahria Town" are the only values allowed outside the
+  list. Only output a specific phase/precinct if it is explicitly stated.
 - bedrooms: extract numbers ("چار بیڈ"->4, "تھری بیڈ"->3, "2 bed"->2).
 - purpose: "buy" for purchasing/خریدنا/چاہیے (ownership context),
            "rent" for kiraya/کرایہ/rent pe lena.
@@ -130,6 +132,10 @@ Rules:
   null if only location/budget given with no property type.
   IMPORTANT: "plot"/zameen/land is NOT residential — output null for
   property_category when the customer asks for a plot or piece of land.
+- property_type: the specific kind asked for. ghar/makan/گھر/مکان/villa/bungalow/kothi -> "house",
+  flat/فلیٹ/اپارٹمنٹ/apartment -> "apartment", plot/zameen/پلاٹ/land -> "plot",
+  shop/dukan/office/دکان/دفتر -> "commercial". null if they only said "property".
+  STT often writes "apartment" as "ڈیپارٹمنٹ" / "department".
 - Only fill a field if the customer actually expressed that preference. Leave others null.
 """.format(
     cities="\n".join(f"  - {c}" for c in KNOWN_CITIES),
@@ -193,6 +199,18 @@ def extract_listing_details(user_message: str) -> dict:
         details["_extraction_error"] = raw
 
     return details
+
+
+# Societies with several phases. A bare name must stay bare: snapping "DHA" to
+# the first match would silently pick a phase (and a city) for the caller.
+MULTI_PHASE_AREAS = {"dha": "DHA", "bahria": "Bahria Town", "bahria town": "Bahria Town"}
+
+_PROPERTY_TYPES = {
+    "house": "house", "villa": "house", "bungalow": "house", "home": "house",
+    "apartment": "apartment", "flat": "apartment", "penthouse": "apartment", "studio": "apartment",
+    "plot": "plot", "land": "plot",
+    "commercial": "commercial", "shop": "commercial", "office": "commercial",
+}
 
 
 def _fuzzy_snap(value: str, candidates: list[str]) -> str | None:
@@ -270,11 +288,14 @@ def extract_criteria(user_query: str) -> dict:
             criteria["city"] = criteria["city"]  # leave as-is for no_coverage path
 
     if criteria.get("area"):
-        snapped = _fuzzy_snap(criteria["area"], KNOWN_AREAS)
+        snapped = (MULTI_PHASE_AREAS.get(str(criteria["area"]).lower().strip())
+                   or _fuzzy_snap(criteria["area"], KNOWN_AREAS))
         if snapped:
             criteria["area"] = snapped
         # If no snap found, leave the raw value — recommend.py's _normalize_place
         # alias table is the final fallback.
+
+    criteria["property_type"] = _PROPERTY_TYPES.get(str(criteria.get("property_type") or "").lower().strip())
 
     return criteria
 
@@ -352,6 +373,21 @@ def _summarize_location(match: dict) -> str:
     return ""
 
 
+def _spoken_price(match: dict) -> str:
+    """Rentals must say so: "price 1.3 lakh" sounds like a sale price."""
+    if match.get("listing_status") == "rent" or match.get("price") is None:
+        return f"rent {format_pkr(match.get('rent_per_month'))} per month"
+    return f"price {format_pkr(match['price'])}"
+
+
+def _type_caveat(match: dict, criteria: dict) -> str:
+    wanted, actual = (criteria or {}).get("property_type"), match.get("property_type")
+    if not wanted or not actual or wanted == actual:
+        return ""
+    names = {"house": "ghar", "commercial": "commercial property"}
+    return f"yeh {names.get(wanted, wanted)} nahi, {names.get(actual, actual)} hai"
+
+
 def _summarize_gaps(match: dict, criteria: dict) -> str:
     breakdown = match.get("match_breakdown", {}) or {}
     gaps: list[str] = []
@@ -371,6 +407,9 @@ def _summarize_gaps(match: dict, criteria: dict) -> str:
 
     if breakdown.get("type_mismatch"):
         gaps.append(breakdown["type_mismatch"])
+
+    if _type_caveat(match, criteria):
+        gaps.append(_type_caveat(match, criteria))
 
     amenities_breakdown = breakdown.get("amenities")
     if isinstance(amenities_breakdown, dict):
@@ -409,9 +448,10 @@ def _render_spoken_answer(user_query: str, matches: list[dict], criteria: dict) 
         )
 
     top = matches[0]
-    price = top.get("price") or top.get("rent_per_month")
-    price_str = format_pkr(price)
+    price_str = _spoken_price(top)
     location_str = _summarize_location(top)
+    if location_str in top["title"]:
+        location_str = ""  # avoids "Bungalow DHA Phase 6, DHA Phase 6"
     gap_str = _summarize_gaps(top, criteria)
     exact_match = not gap_str and top.get("match_score", 0) >= 99.9
 
@@ -428,7 +468,7 @@ def _render_spoken_answer(user_query: str, matches: list[dict], criteria: dict) 
             "Kya aap iske liye visit schedule karna chahenge?",
             "Aap chahenge to mein visit ke liye next step bata deta hoon.",
         ]
-        return f"{opener}, {top['title']}{f', {location_str}' if location_str else ''}, price {price_str}. {_stable_variant(top['title'], followups)}"
+        return f"{opener}, {top['title']}{f', {location_str}' if location_str else ''}, {price_str}. {_stable_variant(top['title'], followups)}"
 
     opener = _stable_variant(
         user_query + top.get("title", ""),
@@ -464,6 +504,8 @@ def _render_spoken_answer(user_query: str, matches: list[dict], criteria: dict) 
 
     if breakdown.get("type_mismatch"):
         caveat_parts.append("listing type alag hai")
+    if _type_caveat(top, criteria):
+        caveat_parts.append(_type_caveat(top, criteria))
 
     amenities_breakdown = breakdown.get("amenities")
     if isinstance(amenities_breakdown, dict) and amenities_breakdown.get("missing"):
@@ -492,7 +534,7 @@ def _render_spoken_answer(user_query: str, matches: list[dict], criteria: dict) 
             investment_line = "Investment ke liye yeh ek solid option hai — is area mein demand stable rehti hai."
 
     pieces = [f"{opener}, {intro}: {top['title']}"]
-    pieces.append(f"price {price_str}.")
+    pieces.append(f"{price_str}.")
     if investment_line:
         pieces.append(investment_line)
     if gap_part:
@@ -527,6 +569,30 @@ def generate_grounded_answer(
 
 
 
+def generate_persona_answer(message: str, context: str, history: list[dict], fallback: str) -> str:
+    """
+    Free-form answer (FAQs, objections) under SYSTEM_PROMPT, grounded in
+    `context`. Returns `fallback` if the LLM is unavailable. Property matches
+    keep using generate_grounded_answer(), whose wording is deterministic.
+    """
+    system = (
+        f"{SYSTEM_PROMPT}\n\n## RETRIEVED COMPANY DATA (the only facts you may state)\n"
+        f"{context or '(nothing was retrieved)'}\n\n"
+        "Reply in at most two short spoken sentences. If the retrieved data does not answer the "
+        "caller, say you don't have that detail. Quote prices exactly as written above."
+    )
+    try:
+        response = _call_llm_with_retry(
+            model=GATEWAY_MODEL,
+            messages=[{"role": "system", "content": system}, *history, {"role": "user", "content": message}],
+            temperature=0.3,
+        )
+        return (response.choices[0].message.content or "").strip() or fallback
+    except Exception as e:
+        print(f"[persona_answer] WARNING: LLM unavailable, using fallback: {type(e).__name__}")
+        return fallback
+
+
 # ---------------------------------------------------------------
 # 3. SINGLE ENTRY POINT
 # ---------------------------------------------------------------
@@ -544,6 +610,7 @@ def answer_query(user_query: str, top_n: int = 5) -> dict:
         bedrooms=criteria.get("bedrooms"),
         purpose=criteria.get("purpose"),
         property_category=criteria.get("property_category"),
+        property_type=criteria.get("property_type"),
         amenities=criteria.get("amenities") or None,
         investment_goals=criteria.get("investment_goals"),
         top_n=top_n,

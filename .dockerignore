@@ -1,0 +1,27 @@
+# Secrets: never bake these into an image layer
+.env
+.env.*
+google_service_account.json
+*.pem
+*.key
+
+# Local state and tooling
+.git
+.github
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+chroma_store
+
+# Not needed at runtime
+tests
+eval
+eval_records
+hybrid_comparison
+script_comparison
+pronunciation_tests
+*.wav
+*.m4a
+*.mp3

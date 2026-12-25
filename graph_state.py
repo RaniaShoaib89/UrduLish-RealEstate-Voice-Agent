@@ -81,6 +81,11 @@ class GraphState(TypedDict, total=False):
     # reschedule/cancel.
     missing_slots: List[str]
 
+    # Set by slot_filling / availability_check: True means this turn is over
+    # (a question was asked, or the flow was handed off), so the router must
+    # not continue to a calendar action. Per-turn only, never persisted.
+    end_turn: bool
+
     # --- Seller / listing slot data ---
     # Mirrors appointment_details: populated incrementally by seller_node
     # as the caller answers across turns. Shape:

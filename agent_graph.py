@@ -40,23 +40,26 @@ import json
 import datetime
 
 from graph_state import GraphState
-from query_agent import extract_criteria, generate_grounded_answer, extract_listing_details
+from query_agent import (
+    extract_criteria, generate_grounded_answer, extract_listing_details,
+    generate_persona_answer, _call_llm_with_retry,
+)
+from conversation_rules import check_visit_slot, is_faq_question, parse_yes_no, today_pkt
 from crm_store import log_listing
 from recommend import recommend_properties
-from retriever import unified_retrieve
-from price_format import format_pkr
+from retriever import semantic_search, get_property_facts
 import appointment_manager
 import calendar_tool
 import crm_store
 import employee_data
 from llm_client import client, MODEL as GATEWAY_MODEL
-from openai import RateLimitError, APIError, APITimeoutError
 
 # Task 4: which appointment_details fields each intent needs before it's
 # safe to call appointment_manager. Anything missing triggers a
 # clarification turn instead of calling the tool with a None.
 REQUIRED_SLOTS = {
-    "book": ["property_name", "date", "start_time", "end_time"],
+    # End times are never required: check_visit_slot() defaults to one hour.
+    "book": ["property_name", "date", "start_time"],
     # BUG FIX: event_id used to be hard-required here, with CRM lookup only
     # attempted when the message happened to contain a narrow set of trigger
     # phrases ("abhi", "pichli", "reschedule", etc). A caller who just said
@@ -68,12 +71,9 @@ REQUIRED_SLOTS = {
     # resolve event_id from their booking history behind the scenes, and
     # only ask which property as a natural follow-up if that resolution is
     # ambiguous — never lead with "give me your reference number."
-    "reschedule": ["new_date", "new_start", "new_end"],
-    # Cancellation should be speakable in natural terms first: property,
-    # date, and time. event_id is resolved from the client's own booking
-    # history when possible, and only asked for as a fallback if the lookup
-    # stays ambiguous.
-    "cancel": ["property_name", "date", "start_time", "end_time"],
+    "reschedule": ["new_date", "new_start"],
+    # "cancel" has none: it needs one resolved booking plus a spoken yes,
+    # both handled in _cancel_turn().
 }
 
 
@@ -138,7 +138,9 @@ def _turn_role_and_content(turn) -> tuple[str, str]:
 
     role = getattr(turn, "type", None) or getattr(turn, "role", None) or "user"
     content = getattr(turn, "content", "")
-    return role, content
+    # add_messages turns history into LangChain messages, whose types are
+    # "human"/"ai" rather than the "user"/"assistant" used everywhere else.
+    return {"human": "user", "ai": "assistant"}.get(role, role), content
 
 
 PROMPT_INJECTION_PATTERNS = (
@@ -183,27 +185,6 @@ Use the recent conversation context to decide. If the current message clearly co
 search, respond with exactly one word: FOLLOWUP_PROPERTY.
 Otherwise respond with exactly one word: OTHER.
 """
-
-
-def _call_llm_with_retry(*, model: str, messages: list[dict], temperature: float = 0):
-    last_error = None
-    for attempt in range(1, 4):
-        try:
-            return client.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-            )
-        except (RateLimitError, APITimeoutError, APIError) as exc:
-            last_error = exc
-            if attempt == 3:
-                raise
-            wait_seconds = 5
-            match = re.search(r"try again in ([\d.]+)s", str(exc))
-            if match:
-                wait_seconds = float(match.group(1)) + 1
-            time.sleep(wait_seconds)
-    raise last_error
 
 
 def _is_followup_property_query(message: str, conversation_history: list) -> bool:
@@ -305,7 +286,7 @@ def safety_node(state: GraphState) -> dict:
 
 INTENT_SYSTEM_PROMPT = """Classify the customer's message into exactly one intent.
 Respond with ONLY the single word, no other text:
-greeting, query, book, reschedule, cancel, seller, complaint, goodbye
+greeting, query, book, reschedule, cancel, seller, objection, complaint, goodbye
 
 - "query" = asking about properties, prices, availability, general questions.
   This includes wanting to see/buy/get a property in general — "plot lena
@@ -332,6 +313,9 @@ greeting, query, book, reschedule, cancel, seller, complaint, goodbye
   STT (speech-to-text) often mishears "bechna"/"bechna hai" (sell) as "bhejna"/"bhejna hai" (send) —
   treat "ghar bhejna hai", "property bhejna hai", "makan bhejna chahta hoon" as "seller" intent
   when the context is a property transaction, not a literal delivery/forwarding request.
+- "objection" = pushes back on something the agent offered: the price is too high ("bahut mehnga hai"),
+  doubts about trusting the company, the area, the builder, or maintenance costs. A neutral question
+  ("kya yeh acha investment hai?", "is ki price kya hai?") is "query", and anger about service is "complaint".
 - "complaint" = expresses frustration, dissatisfaction, or asks for a human after a bad experience
 - "goodbye" = ending the conversation, thanks, that's all
 - "greeting" = only if this is a pure hello with no other content
@@ -378,7 +362,14 @@ def intent_detection_node(state: GraphState) -> dict:
     # a clarifying question (slot_filling_node, availability_check_node),
     # and it's persisted across turns via crm_store.SESSION_FIELDS, so it's
     # safe to read here as ground truth.
-    pending_question = state.get("pending_question") if state.get("missing_slots") else None
+    # Every node that finishes a turn clears it, so it needs no missing_slots
+    # check (which used to hide the seller flow's pending question).
+    pending_question = state.get("pending_question")
+
+    # A plain yes/no to "cancel kar doon?" needs no LLM call.
+    details = state.get("appointment_details") or {}
+    if details.get("_awaiting_confirmation") and parse_yes_no(message) is not None:
+        return {"intent": "cancel"}
 
     system_prompt = INTENT_SYSTEM_PROMPT
     conversation_history = state.get("conversation_history", []) or []
@@ -403,7 +394,7 @@ def intent_detection_node(state: GraphState) -> dict:
             f"or a plain greeting/goodbye unrelated to that question)."
         )
 
-    response = client.chat.completions.create(
+    response = _call_llm_with_retry(
         model=GATEWAY_MODEL,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -412,7 +403,7 @@ def intent_detection_node(state: GraphState) -> dict:
         temperature=0,
     )
     intent = response.choices[0].message.content.strip().lower()
-    if intent not in {"greeting", "query", "book", "reschedule", "cancel", "seller", "complaint", "goodbye"}:
+    if intent not in {"greeting", "query", "book", "reschedule", "cancel", "seller", "objection", "complaint", "goodbye"}:
         intent = "query"  # safe fallback — same principle as query_agent's JSON parse fallback
 
     # BUG FIX: the system_prompt instruction above ("keep the same intent
@@ -487,65 +478,80 @@ def intent_detection_node(state: GraphState) -> dict:
 @log_transition("rag")
 def rag_node(state: GraphState) -> dict:
     """
-    Wraps retriever.unified_retrieve() — the semantic/structured-routing
-    lookup, distinct from recommendation_node's scored ranking. Used for
-    questions like "do you help with registry" that aren't a property
-    search with criteria, just a factual/FAQ lookup.
+    FAQ / follow-up answers, distinct from recommendation_node's scored
+    ranking: "do you help with registry", "is ka size kya hai".
 
-    BUG FIX: this used to call unified_retrieve(message) with nothing else
-    — no idea a specific property was already on the table from an earlier
-    recommendation_node turn. A vague follow-up like "yeh Islamabad mein
-    hai?" would then run a brand-new, unfiltered semantic search on that
-    sentence, which could easily surface a DIFFERENT property's brochure
-    chunk, and _summarize_rag() spoke that chunk's raw text back as fact —
-    that's exactly how "Bahria Town ... F-10 Markaz" got said about a
-    property that was actually in Karachi. If a property was already
-    discussed this conversation, scope the semantic search to that
-    specific property_id instead of searching the whole collection fresh.
+    If a property was already discussed, retrieval is scoped to it, so a
+    follow-up like "yeh Islamabad mein hai?" can't surface another listing's
+    facts. The answer is phrased by the LLM under SYSTEM_PROMPT, using only
+    the retrieved text.
     """
     message = state.get("current_message", "")
-    last_property_id = None
-    last_matches = state.get("tool_outputs", {}).get("recommendation")
-    if last_matches and isinstance(last_matches, list) and last_matches:
-        last_property_id = last_matches[0].get("id")
-    if last_property_id is None:
-        last_property_id = state.get("property_preferences", {}).get("_last_recommended_property_id")
-    result = unified_retrieve(message, property_id=last_property_id)
+    chunks, facts = _grounding_context(state, message)
+    fallback = _faq_answer_text(chunks) if is_faq_question(message) else None
+    answer = _strip_markdown(generate_persona_answer(
+        message, _join_context(chunks, facts), _recent_history(state),
+        fallback=fallback or "Ye detail mere paas abhi nahi hai. Kya mein kisi aur cheez mein madad karun?",
+    ))
 
     tool_outputs = dict(state.get("tool_outputs", {}))
-    tool_outputs["rag"] = result
+    tool_outputs["rag"] = {"results": chunks, "property": facts}
 
-    _log_transcript(state, intent="query", raw_query=message, extra={"rag_route": result["route"]})
+    _log_transcript(state, intent="query", raw_query=message, answer=answer, extra={"rag_hits": len(chunks)})
 
     return {
         "tool_outputs": tool_outputs,
-        "response": _summarize_rag(result),
+        "response": answer,
         "pending_question": None,  # this is a final answer, not a clarifying question
     }
 
 
-def _summarize_rag(result: dict) -> str:
-    if result["route"] == "structured" and result["results"]:
-        top = result["results"][0]
-        price = top.get('price') or top.get('rent_per_month')
-        # BUG FIX: this used to speak f"PKR {price:,}" — a raw digit string
-        # like "PKR 45,000,000", which is both unnatural for TTS to read
-        # aloud and inconsistent with recommendation_node's phrasing. Route
-        # it through the same format_pkr() used everywhere else a price is
-        # spoken, so this says "4 crore 50 lakh" like every other answer.
-        return f"Jee bilkul, {top['title']} {top['area_name']} mein available hai, is ki price {format_pkr(price)} hai."
-    if result["route"] == "semantic" and result["results"]:
-        # BUG FIX: if this was scoped to a specific property (see rag_node)
-        # and Chroma still came back empty for that property's own chunks,
-        # do NOT fall through and let a later branch read out some other
-        # property's text as if it answered the question — that's exactly
-        # how "Bahria Town ... F-10 Markaz" got said about a Karachi
-        # property. Say honestly that the detail isn't available instead.
-        return f"Jee bilkul, {result['results'][0]['text'][:250]}"
-    if result.get("grounded_to_property_id") is not None:
-        return "Ye detail mere paas abhi nahi hai us property ke liye, mein confirm kar ke aap ko bata deta hoon."
-    return "Mujhe is baare mein exact detail nahi mil saki, kya aap thora mazeed bata sakte hain?"
+def _grounding_context(state: GraphState, message: str) -> tuple[list[dict], str | None]:
+    """Retrieved chunks plus the DB facts of the property under discussion."""
+    property_id = (state.get("property_preferences") or {}).get("_last_recommended_property_id")
+    chunks, facts = [], None
+    try:
+        chunks = semantic_search(message, n_results=5, property_id=property_id)
+    except Exception as e:
+        print(f"[rag] WARNING: semantic search failed: {type(e).__name__}: {e}")
+    if property_id is not None:
+        try:
+            facts = get_property_facts(property_id)
+        except Exception as e:
+            print(f"[rag] WARNING: property lookup failed: {type(e).__name__}: {e}")
+    return chunks, facts
 
+
+def _join_context(chunks: list[dict], facts: str | None) -> str:
+    parts = [f"Property under discussion: {facts}"] if facts else []
+    return "\n".join(parts + [c["text"] for c in chunks])
+
+
+def _faq_answer_text(chunks: list[dict]) -> str | None:
+    """The stored answer of the best FAQ hit, for when the LLM is unavailable."""
+    for chunk in chunks:
+        if (chunk.get("metadata") or {}).get("type") == "faq" and " A: " in chunk["text"]:
+            return chunk["text"].split(" A: ", 1)[1]
+    return None
+
+
+def _recent_history(state: GraphState) -> list[dict]:
+    turns = [_turn_role_and_content(t) for t in (state.get("conversation_history") or [])[-6:]]
+    return [{"role": role, "content": content} for role, content in turns
+            if content and role in ("user", "assistant")]
+
+
+@log_transition("objection")
+def objection_node(state: GraphState) -> dict:
+    """Price/trust/area/builder pushback, answered under SYSTEM_PROMPT's objection rules."""
+    message = state.get("current_message", "")
+    chunks, facts = _grounding_context(state, message)
+    answer = _strip_markdown(generate_persona_answer(
+        message, _join_context(chunks, facts), _recent_history(state),
+        fallback="Jee, aap ki baat samajh sakta hoon. Kya mein aap ko kisi aur budget ya area mein options dikhaun?",
+    ))
+    _log_transcript(state, intent="objection", raw_query=message, answer=answer)
+    return {"response": answer, "pending_question": None}
 
 
 @log_transition("recommendation")
@@ -577,7 +583,7 @@ def recommendation_node(state: GraphState) -> dict:
     matches = recommend_properties(
         budget=prefs.get("budget"), city=prefs.get("city"), area=prefs.get("area"),
         bedrooms=prefs.get("bedrooms"), purpose=prefs.get("purpose"),
-        property_category=prefs.get("property_category"),
+        property_category=prefs.get("property_category"), property_type=prefs.get("property_type"),
         amenities=prefs.get("amenities"), investment_goals=investment_goals,
     )
     answer = generate_grounded_answer(message, matches, prefs, conversation_history=conversation_history)
@@ -667,6 +673,31 @@ def _format_spoken_time(time_str: str) -> str:
         return time_str
 
 
+def _record_outcome(state: GraphState, action: str, status: str, details: dict, result: dict,
+                    date_field="date", start_field="start_time", end_field="end_time") -> None:
+    """
+    CRM bookkeeping after a calendar action. The calendar is already changed
+    by now, so a DB failure here must not turn a real success into an error:
+    the caller would be told it failed and book a second time.
+    """
+    client_id = state.get("user_profile", {}).get("client_id")
+    try:
+        if result.get("success") and action != "Booking":
+            crm_store.cancel_pending_reminders(details.get("event_id"))
+        appt_id = _log_appointment(state, status, details, result, date_field, start_field, end_field)
+        if not appt_id:
+            return
+        if not result.get("success"):
+            crm_store.create_manual_followup(
+                client_id, reason=f"{action} failed: {result.get('error')}", appointment_id=appt_id
+            )
+        elif action != "Cancellation":
+            crm_store.create_appointment_reminder(client_id, appt_id, details.get(date_field))
+    except Exception as e:
+        print(f"[crm] ERROR: {action} result not recorded (event_id={result.get('event_id') or details.get('event_id')}): "
+              f"{type(e).__name__}: {e}")
+
+
 @log_transition("booking")
 def booking_node(state: GraphState) -> dict:
     """
@@ -678,7 +709,7 @@ def booking_node(state: GraphState) -> dict:
     profile = state.get("user_profile", {})
 
     result = appointment_manager.book_appointment(
-        client_name=profile.get("name"),
+        client_name=profile.get("name") or "Caller",
         client_phone=profile.get("phone"),
         employee=details.get("employee"),
         employee_email=details.get("employee_email"),
@@ -695,31 +726,19 @@ def booking_node(state: GraphState) -> dict:
     tool_outputs["booking"] = result
 
     status = "booked" if result.get("success") else "failed"
-    appt_id = _log_appointment(state, status, details, result)
-    if result.get("success") and appt_id:
-        crm_store.create_appointment_reminder(profile.get("client_id"), appt_id, details.get("date"))
-    elif appt_id:
-        crm_store.create_manual_followup(
-            profile.get("client_id"), reason=f"Booking failed: {result.get('error')}", appointment_id=appt_id
-        )
+    _record_outcome(state, "Booking", status, details, result)
 
     response = (
         f"Aap ki visit {_format_spoken_date(details.get('date'))} ko {_format_spoken_time(details.get('start_time'))} baje ke liye book ho gayi hai."
         if result.get("success")
         else "Sorry, booking abhi complete nahi ho saki. Mein isko manually check karwa deta hoon, aur aapko confirm kar deta hoon."
     )
-    # BUG FIX: previously ended conversation on success, clearing session_state.
-    # This meant a same-call reschedule lost client_id and event_id, so the
-    # CRM lookup in slot_filling_node found nothing and reschedule silently
-    # failed. Only goodbye_node should end the session now.
-    # Also persist event_id into appointment_details for same-call reschedule.
-    updated_details = dict(details)
-    if result.get("success") and result.get("event_id"):
-        updated_details["event_id"] = result["event_id"]
+    # The session stays open, but the finished booking's slots are cleared so a
+    # second request in the same call starts clean. A later reschedule/cancel
+    # finds this booking again through the CRM.
     return {
         "tool_outputs": tool_outputs, "appointment_status": status, "response": response,
-        "appointment_details": updated_details,
-        "conversation_ended": False, "pending_question": None,
+        "appointment_details": {}, "conversation_ended": False, "pending_question": None,
     }
 
 
@@ -743,28 +762,15 @@ def reschedule_node(state: GraphState) -> dict:
     tool_outputs["reschedule"] = result
 
     status = "rescheduled" if result.get("success") else "failed"
-    appt_id = _log_appointment(state, status, details, result, date_field="new_date",
-                                start_field="new_start", end_field="new_end")
-    if result.get("success") and appt_id:
-        crm_store.create_appointment_reminder(profile.get("client_id"), appt_id, details.get("new_date"))
-    elif appt_id:
-        crm_store.create_manual_followup(
-            profile.get("client_id"), reason=f"Reschedule failed: {result.get('error')}", appointment_id=appt_id
-        )
+    _record_outcome(state, "Reschedule", status, details, result, "new_date", "new_start", "new_end")
 
     response = (
-        f"Aap ki visit {_format_spoken_date(details.get('new_date'))} ko {_format_spoken_time(details.get('new_start'))} baje ke liye reschedule ho gayi hai."
+        f"Aap ki {details.get('property_name') or ''} visit {_format_spoken_date(details.get('new_date'))} ko {_format_spoken_time(details.get('new_start'))} baje ke liye reschedule ho gayi hai."
         if result.get("success") else "Sorry, reschedule abhi complete nahi ho saka. Mein isko manually check karwa deta hoon, aur aapko confirm kar deta hoon."
     )
-    # BUG FIX: same as booking_node — don't end session so caller can cancel
-    # or ask questions after rescheduling in the same call.
-    updated_details = dict(details)
-    if result.get("success") and result.get("event_id"):
-        updated_details["event_id"] = result["event_id"]
     return {
         "tool_outputs": tool_outputs, "appointment_status": status, "response": response,
-        "appointment_details": updated_details,
-        "conversation_ended": False, "pending_question": None,
+        "appointment_details": {}, "conversation_ended": False, "pending_question": None,
     }
 
 
@@ -787,11 +793,7 @@ def cancellation_node(state: GraphState) -> dict:
     tool_outputs["cancellation"] = result
 
     status = "cancelled" if result.get("success") else "failed"
-    appt_id = _log_appointment(state, status, details, result)
-    if not result.get("success") and appt_id:
-        crm_store.create_manual_followup(
-            profile.get("client_id"), reason=f"Cancellation failed: {result.get('error')}", appointment_id=appt_id
-        )
+    _record_outcome(state, "Cancellation", status, details, result)
 
     # BUG FIX: result.get("error") is a raw technical string from
     # calendar_tool/appointment_manager (e.g. "Calendar delete error:
@@ -808,8 +810,16 @@ def cancellation_node(state: GraphState) -> dict:
     )
     return {
         "tool_outputs": tool_outputs, "appointment_status": status, "response": response,
-        "conversation_ended": bool(result.get("success")), "pending_question": None,
+        "appointment_details": {}, "conversation_ended": False, "pending_question": None,
     }
+
+
+_NON_HOME_TYPES = ("plot", "land", "shop", "office", "commercial", "plaza", "godown", "warehouse")
+
+
+def _is_home(property_type) -> bool:
+    kind = str(property_type or "").lower()
+    return bool(kind) and not any(t in kind for t in _NON_HOME_TYPES)
 
 
 @log_transition("seller")
@@ -823,8 +833,11 @@ def seller_node(state: GraphState) -> dict:
     extracted = extract_listing_details(message)
     listing.update({k: v for k, v in extracted.items() if v not in (None, "", [])})
 
-    required = ("area", "property_type", "bedrooms", "expected_price")
-    missing = [f for f in required if not listing.get(f)]
+    # Only homes have bedrooms; asking a plot or shop owner loops forever.
+    required = ["area", "property_type", "expected_price"]
+    if _is_home(listing.get("property_type")):
+        required.insert(2, "bedrooms")
+    missing = [f for f in required if listing.get(f) in (None, "")]
 
     if missing:
         prompts = {
@@ -834,14 +847,15 @@ def seller_node(state: GraphState) -> dict:
             "expected_price": "expected price",
         }
         asks = ", ".join(prompts[f] for f in missing)
+        question = f"Jee bilkul, bas {asks} bata dein, phir mein next step share karta hoon."
         return {
             "listing_details": listing,
-            "response": f"Jee bilkul, bas {asks} bata dein, phir mein next step share karta hoon.",
-            "pending_question": "listing_slots",
+            "response": question,
+            "pending_question": question,
             "conversation_ended": False,
         }
 
-    # All four slots filled — write the draft listing instead of just
+    # All slots filled — write the draft listing instead of just
     # describing that a next step exists.
     user_profile = state.get("user_profile", {})
     client_id = user_profile.get("client_id")
@@ -852,7 +866,7 @@ def seller_node(state: GraphState) -> dict:
                 client_id=client_id,
                 area=listing["area"],
                 property_type=listing["property_type"],
-                bedrooms=int(listing["bedrooms"]),
+                bedrooms=int(listing["bedrooms"]) if listing.get("bedrooms") is not None else None,
                 expected_price=str(listing["expected_price"]),
                 status="draft",
             )
@@ -860,9 +874,10 @@ def seller_node(state: GraphState) -> dict:
             print(f"[seller_node] WARNING: failed to log listing: {e}")
 
     if listing_id:
+        bedrooms = f"{listing['bedrooms']} bedroom, " if listing.get("bedrooms") is not None else ""
         response = (
             f"Shukriya, aapki listing draft ho gayi hai — {listing['property_type']} "
-            f"{listing['area']} mein, {listing['bedrooms']} bedroom, {listing['expected_price']}. "
+            f"{listing['area']} mein, {bedrooms}{listing['expected_price']}. "
             "Hamari team review karke aapko 24 ghanton mein confirm kar degi."
         )
     else:
@@ -874,7 +889,9 @@ def seller_node(state: GraphState) -> dict:
         )
 
     return {
-        "listing_details": listing,
+        # A saved listing is done; keeping it would insert a duplicate on the
+        # next seller turn. An unsaved one is kept so it can be retried.
+        "listing_details": {} if listing_id else listing,
         "response": response,
         "pending_question": None,
         "conversation_ended": False,
@@ -903,18 +920,14 @@ def email_node(state: GraphState) -> dict:
     "Match -> Appointment -> Calendar -> Email -> CRM Update" chain from
     the original task diagram.
     """
-    # BUG FIX: appointment_manager now fires the notification email
-    # asynchronously (see appointment_manager._send_email_async) so a slow
-    # SMTP send can't blaock the spoken response — which means "email_sent"
-    # is no longer known at this point in the turn, it's just been kicked
-    # off. Say something that's true regardless of timing rather than
-    # asserting delivery that hasn't necessarily happened yet.
+    # The email goes to the assigned employee, never to the caller, and is
+    # still in flight here, so don't promise the caller a confirmation email.
     last_tool = state.get("tool_outputs", {})
     action_taken = any(
         k in last_tool and isinstance(last_tool[k], dict) and last_tool[k].get("success")
         for k in ("booking", "reschedule", "cancellation")
     )
-    note = " Confirmation email bhi bhej di jayegi." if action_taken else ""
+    note = " Hamari team ko bhi inform kiya ja raha hai." if action_taken else ""
     return {"response": state.get("response", "") + note}
 
 
@@ -931,7 +944,6 @@ SLOT_QUESTIONS = {
     "date": "kaunsa din theek rahega aap ke liye",
     "start_time": "kis time aana chahte hain",
     "end_time": "kis time tak visit khatam karni hai",
-    "event_id": "apna booking reference number bata dein",
     "new_date": "naya kaunsa din theek rahega",
     "new_start": "naya start time kya hoga",
     "new_end": "naya end time kya hoga",
@@ -943,12 +955,14 @@ SLOT_QUESTIONS = {
 # that's what appointment_manager.reschedule_appointment expects.
 FIELD_MAP_BY_INTENT = {
     "book": {"property_name": "property_name", "date": "date",
-             "start_time": "start_time", "end_time": "end_time", "event_id": "event_id"},
+             "start_time": "start_time", "end_time": "end_time"},
     "reschedule": {"property_name": "property_name", "date": "new_date",
-                   "start_time": "new_start", "end_time": "new_end", "event_id": "event_id"},
+                   "start_time": "new_start", "end_time": "new_end"},
     "cancel": {"property_name": "property_name", "date": "date",
-               "start_time": "start_time", "end_time": "end_time", "event_id": "event_id"},
+               "start_time": "start_time", "end_time": "end_time"},
 }
+# event_id is deliberately not taken from speech: a caller could name (or the
+# LLM invent) someone else's booking. It is only ever resolved from their own.
 
 SLOT_EXTRACTION_SYSTEM_PROMPT = """Extract appointment scheduling details from the customer's message.
 Respond with ONLY a JSON object, no other text, no markdown fences, using exactly these keys:
@@ -1018,7 +1032,7 @@ def _resolve_date(raw: str) -> str:
     except ValueError:
         pass
 
-    today = datetime.date.today()
+    today = today_pkt()
     lower = raw_stripped.lower()
 
     # Relative offset
@@ -1072,9 +1086,9 @@ def extract_appointment_slots(message: str) -> dict:
     convert "aaj"/"kal" to YYYY-MM-DD, passing them through literally
     and causing Google Calendar 400 Bad Request errors.
     """
-    today = datetime.date.today().isoformat()
+    today = today_pkt().strftime("%Y-%m-%d (%A)")
     try:
-        response = client.chat.completions.create(
+        response = _call_llm_with_retry(
             model=GATEWAY_MODEL,
             messages=[
                 {"role": "system", "content": SLOT_EXTRACTION_SYSTEM_PROMPT.format(today=today)},
@@ -1108,177 +1122,167 @@ def extract_appointment_slots(message: str) -> dict:
     return result
 
 
+# Words the extractor returns for "is property ki visit" and similar: they
+# refer to a property without naming one, so they must not replace a real title.
+_VAGUE_PROPERTY_WORDS = {
+    "property", "ghar", "house", "home", "plot", "apartment", "flat", "visit", "booking", "appointment",
+    "yeh", "ye", "is", "us", "wo", "woh", "wali", "wala", "this", "that", "the", "meri", "apni", "my",
+}
+_SLOT_KEYS = ("property_name", "date", "start_time", "end_time")
+
+
+def _extract_slots(message: str) -> dict:
+    slots = {k: v for k, v in extract_appointment_slots(message).items() if k in _SLOT_KEYS}
+    words = re.findall(r"\w+", str(slots.get("property_name", "")).lower())
+    if all(w in _VAGUE_PROPERTY_WORDS for w in words):
+        slots.pop("property_name", None)
+    return slots
+
+
+def _describe_booking(booking: dict) -> str:
+    return (f"{booking.get('property_title')}, {_format_spoken_date(booking.get('date'))} "
+            f"{_format_spoken_time(booking.get('start_time'))} baje")
+
+
+def _find_booking(client_id, slots: dict) -> dict | None:
+    """
+    The one active booking the caller means, or None if that isn't certain.
+    If they gave any detail it has to match: falling back to "their latest
+    booking" here is what used to cancel the wrong visit.
+    """
+    if not client_id:
+        return None
+    if any(slots.get(k) for k in ("property_name", "date", "start_time")):
+        return crm_store.get_appointment_by_client_details(
+            client_id=client_id,
+            property_title=slots.get("property_name"),
+            date=slots.get("date"),
+            start_time=slots.get("start_time"),
+        )
+    return crm_store.get_latest_appointment_for_client(client_id)
+
+
+def _ask(question: str, details: dict, missing: list) -> dict:
+    """End the turn on a clarifying question."""
+    return {"appointment_details": details, "missing_slots": missing, "response": question,
+            "pending_question": question, "end_turn": True}
+
+
+def _finish(response: str) -> dict:
+    """End the turn on a final answer, abandoning the appointment flow."""
+    return {"appointment_details": {}, "missing_slots": [], "response": response,
+            "pending_question": None, "end_turn": True}
+
+
+def _ask_which_booking(client_id, action: str, details: dict) -> dict:
+    active = crm_store.get_active_appointments(client_id) if client_id else []
+    if not active:
+        return _finish("Mujhe aap ki koi active booking nahi mili. Kya aap nayi visit book karna chahenge?")
+    listed = "; ".join(_describe_booking(b) for b in active[:3])
+    return _ask(f"Aap ki yeh booking hai: {listed}. Kaun si {action} karni hai? Property ka naam bata dein.",
+                details, ["property_name"])
+
+
+def _cancel_turn(client_id, message: str, details: dict) -> dict:
+    """Resolve one booking, read it back, and cancel only after a clear yes."""
+    if details.get("_awaiting_confirmation"):
+        answer = parse_yes_no(message)
+        if answer is True:
+            confirmed = {k: v for k, v in details.items() if k != "_awaiting_confirmation"}
+            return {"appointment_details": confirmed, "missing_slots": [], "pending_question": None,
+                    "end_turn": False}
+        if answer is False:
+            return _finish("Theek hai, aap ki visit cancel nahi ki. Kya mein kisi aur cheez mein madad karun?")
+        details = {}  # they named something else: resolve from scratch
+
+    slots = {k: v for k, v in details.items() if k in _SLOT_KEYS}
+    slots.update(_extract_slots(message))
+
+    booking = _find_booking(client_id, slots)
+    if not booking or not booking.get("event_id"):
+        # Drop what didn't match, or a wrong date would block every retry.
+        return _ask_which_booking(client_id, "cancel", {})
+
+    resolved = {
+        "event_id": booking["event_id"], "property_name": booking.get("property_title"),
+        "date": booking.get("date"), "start_time": booking.get("start_time"), "end_time": booking.get("end_time"),
+        "employee_name": booking.get("employee"), "employee_email": booking.get("employee_email"),
+        "_awaiting_confirmation": True,
+    }
+    return _ask(f"Aap ki visit hai: {_describe_booking(booking)}. Kya mein isko cancel kar doon?", resolved, [])
+
+
 @log_transition("slot_filling")
 def slot_filling_node(state: GraphState) -> dict:
     """
-    Task 4: "ask clarification instead of guessing." First runs
-    extract_appointment_slots() against this turn's message and merges
-    anything found into appointment_details (without overwriting fields
-    already set from a previous turn), THEN checks appointment_details
-    against REQUIRED_SLOTS for the current intent. If anything's still
-    missing, this turn ends with a clarifying question and missing_slots
-    populated — the graph does NOT proceed to booking/reschedule/
-    cancellation with a None in a required field.
+    Task 4: "ask clarification instead of guessing." Merges what this turn's
+    message says into appointment_details (the caller's newest words win, so
+    corrections work), validates the visit time, resolves the booking for
+    reschedule/cancel, and ends the turn with a question if anything is still
+    missing or ambiguous.
 
-    Also auto-fills employee assignment from employee_data.py when a
-    property/city is already known, so the caller isn't asked to pick an
-    employee themselves — that's staff-side, not something the client
-    should have to know.
+    Also auto-fills the employee, which is staff-side and not something the
+    caller should be asked.
     """
     intent = state.get("intent")
-    required = REQUIRED_SLOTS.get(intent, [])
-    details = dict(state.get("appointment_details", {}))
-
+    details = dict(state.get("appointment_details") or {})
     message = state.get("current_message", "")
-    extracted = extract_appointment_slots(message)
-    field_map = FIELD_MAP_BY_INTENT.get(intent, {})
-    for generic_key, target_key in field_map.items():
-        if generic_key in extracted and not details.get(target_key):
+    client_id = state.get("user_profile", {}).get("client_id")
+
+    if intent == "cancel":
+        return _cancel_turn(client_id, message, details)
+
+    extracted = _extract_slots(message)
+    date_key, start_key, end_key = (
+        ("new_date", "new_start", "new_end") if intent == "reschedule" else ("date", "start_time", "end_time")
+    )
+    if extracted.get("start_time"):
+        details.pop(end_key, None)  # an old end time doesn't belong to a new start
+    for generic_key, target_key in FIELD_MAP_BY_INTENT.get(intent, {}).items():
+        if extracted.get(generic_key):
             details[target_key] = extracted[generic_key]
 
-    # Fallback: if the caller already discussed a specific property earlier
-    # this conversation (via recommendation_node), don't make them repeat
-    # it just to book — use the top match from that turn's results.
-    # Checks tool_outputs first (same-turn case: property recommended and
-    # booking requested in one message) and falls back to
-    # property_preferences["_last_recommended_property"] (cross-turn case —
-    # see recommendation_node's comment on why this is persisted there and
-    # not in tool_outputs, which doesn't survive between turns).
+    # Don't make the caller repeat a property they were just recommended.
+    # (Persisted in property_preferences because tool_outputs is per-turn.)
     if intent == "book" and not details.get("property_name"):
-        last_matches = state.get("tool_outputs", {}).get("recommendation")
-        if last_matches:
-            details["property_name"] = last_matches[0].get("title")
-        else:
-            last_property = state.get("property_preferences", {}).get("_last_recommended_property")
-            if last_property:
-                details["property_name"] = last_property
+        last_property = (state.get("property_preferences") or {}).get("_last_recommended_property")
+        if last_property:
+            details["property_name"] = last_property
 
-    # Auto-assign employee based on known city preference, if not already set
     if intent == "book" and not details.get("employee_email"):
-        city = state.get("property_preferences", {}).get("city")
+        city = (state.get("property_preferences") or {}).get("city")
         emp = employee_data.get_employee_by_city(city)
         details["employee"] = emp["id"]
         details["employee_name"] = emp["name"]
         details["employee_email"] = emp["email"]
 
-    # Reschedule flow: resolve the booking from the caller's own history
-    # the same way cancel already does — try a property-name match first,
-    # then fall back to their single most recent active booking. BUG FIX:
-    # this fallback used to only fire when the message happened to contain
-    # one of a narrow set of trigger phrases ("abhi", "pichli",
-    # "reschedule", etc) — a caller who just said "apni visit ka time
-    # change karna hai" (completely ordinary phrasing, no trigger word)
-    # skipped this entirely and got asked to recite a booking reference
-    # number outright, which a real client never has memorized. Always
-    # attempt the lookup regardless of exact wording; asking for a
-    # reference number is now a last resort, not the first move.
-    if intent == "reschedule" and not details.get("event_id"):
-        client_id = state.get("user_profile", {}).get("client_id")
-        if client_id and details.get("property_name"):
-            existing = crm_store.get_appointment_by_client_details(
-                client_id=client_id,
-                property_title=details.get("property_name"),
-            )
-            if existing:
-                details.setdefault("event_id", existing.get("event_id"))
-                details.setdefault("property_name", existing.get("property_title"))
-                details.setdefault("old_date", existing.get("date"))
-                details.setdefault("old_start", existing.get("start_time"))
-                details.setdefault("old_end", existing.get("end_time"))
-                details.setdefault("employee_name", existing.get("employee"))
-                details.setdefault("employee_email", existing.get("employee_email"))
+    if intent == "reschedule" and (extracted.get("property_name") or not details.get("event_id")):
+        booking = _find_booking(client_id, {"property_name": details.get("property_name")})
+        if not booking or not booking.get("event_id"):
+            keep = {k: details[k] for k in (date_key, start_key, end_key) if details.get(k)}
+            return _ask_which_booking(client_id, "reschedule", keep)
+        details.update({
+            "event_id": booking["event_id"], "property_name": booking.get("property_title"),
+            "old_date": booking.get("date"), "old_start": booking.get("start_time"),
+            "old_end": booking.get("end_time"), "employee_name": booking.get("employee"),
+            "employee_email": booking.get("employee_email"),
+        })
 
-        if client_id and not details.get("event_id"):
-            latest = crm_store.get_latest_appointment_for_client(client_id)
-            if latest:
-                details.setdefault("event_id", latest.get("event_id"))
-                details.setdefault("property_name", latest.get("property_title"))
-                details.setdefault("old_date", latest.get("date"))
-                details.setdefault("old_start", latest.get("start_time"))
-                details.setdefault("old_end", latest.get("end_time"))
-                details.setdefault("employee_name", latest.get("employee"))
-                details.setdefault("employee_email", latest.get("employee_email"))
+    slot, problem = check_visit_slot(details.get(date_key), details.get(start_key), details.get(end_key))
+    details.update({date_key: slot["date"], start_key: slot["start"], end_key: slot["end"]})
 
-    # Cancel flow: resolve the booking from the caller's own appointment
-    # history using natural details first. This avoids forcing people to
-    # hunt for a reference number before they can cancel.
-    if intent == "cancel" and not details.get("event_id"):
-        client_id = state.get("user_profile", {}).get("client_id")
-        if client_id and details.get("property_name") and details.get("date"):
-            existing = crm_store.get_appointment_by_client_details(
-                client_id=client_id,
-                property_title=details.get("property_name"),
-                date=details.get("date"),
-                start_time=details.get("start_time"),
-                end_time=details.get("end_time"),
-            )
-            if existing:
-                details.setdefault("event_id", existing.get("event_id"))
-                details.setdefault("property_name", existing.get("property_title"))
-                details.setdefault("date", existing.get("date"))
-                details.setdefault("start_time", existing.get("start_time"))
-                details.setdefault("end_time", existing.get("end_time"))
-                details.setdefault("employee_name", existing.get("employee"))
-                details.setdefault("employee_email", existing.get("employee_email"))
-
-        # BUG FIX: this used to only fire on a narrow set of trigger
-        # phrases ("abhi", "pichli", etc) — same issue as reschedule above.
-        # Always attempt the fallback; a client with exactly one active
-        # booking shouldn't need to say a magic word to have it found.
-        if client_id and not details.get("event_id"):
-            latest = crm_store.get_latest_appointment_for_client(client_id)
-            if latest:
-                details.setdefault("event_id", latest.get("event_id"))
-                details.setdefault("property_name", latest.get("property_title"))
-                details.setdefault("date", latest.get("date"))
-                details.setdefault("start_time", latest.get("start_time"))
-                details.setdefault("end_time", latest.get("end_time"))
-                details.setdefault("employee_name", latest.get("employee"))
-                details.setdefault("employee_email", latest.get("employee_email"))
-
-    if intent == "reschedule" and not details.get("event_id"):
-        # Couldn't resolve automatically (no active booking on file, or
-        # more than one and no property name given to disambiguate) — ask
-        # naturally which property, exactly mirroring cancel's fallback
-        # below. A reference number is never the first thing asked for.
-        lookup_question = (
-            "Zaroor! Yeh reschedule kis property ki visit ke liye hai? "
-            "Property ka naam bata dein, phir main aapki booking dhoondh leti hoon."
-        )
-        return {
-            "appointment_details": details,
-            "missing_slots": [f for f in ("property_name",) if not details.get(f)] or ["property_name"],
-            "response": lookup_question,
-            "pending_question": lookup_question,
-        }
-
-    if intent == "cancel" and not details.get("event_id"):
-        lookup_question = (
-            "Zaroor! Mujhe apni booking ka property name, date aur time bata dein, "
-            "phir main cancellation confirm kar deta hoon."
-        )
-        return {
-            "appointment_details": details,
-            "missing_slots": [f for f in ("property_name", "date", "start_time", "end_time") if not details.get(f)],
-            "response": lookup_question,
-            "pending_question": lookup_question,
-        }
-
-    missing = [f for f in required if not details.get(f)]
-
+    missing = [f for f in REQUIRED_SLOTS.get(intent, []) if not details.get(f)]
     if missing:
         questions = [SLOT_QUESTIONS.get(f, f) for f in missing]
-        # Build a natural Roman UrduLish clarifying question
-        if len(questions) == 1:
-            response = f"Zaroor! Bas ek cheez bata dein — {questions[0]}?"
+        if problem:
+            question = f"Sorry, {problem}. " + ", aur ".join(questions).capitalize() + "?"
+        elif len(questions) == 1:
+            question = f"Zaroor! Bas ek cheez bata dein, {questions[0]}?"
         else:
-            response = "Zaroor! Kuch cheezein confirm karni hain — " + "، aur ".join(questions) + "?"
-        return {
-            "appointment_details": details, "missing_slots": missing, "response": response,
-            "pending_question": response,
-        }
+            question = "Zaroor! Kuch cheezein confirm karni hain: " + ", aur ".join(questions) + "?"
+        return _ask(question, details, missing)
 
-    return {"appointment_details": details, "missing_slots": [], "pending_question": None}
+    return {"appointment_details": details, "missing_slots": [], "pending_question": None, "end_turn": False}
 
 
 @log_transition("availability_check")
@@ -1304,7 +1308,7 @@ def availability_check_node(state: GraphState) -> dict:
     date, start, end = details.get(date_field), details.get(start_field), details.get(end_field)
     if not (date and start and end):
         # Shouldn't happen if slot_filling ran first, but don't crash if it does
-        return {"missing_slots": [date_field, start_field, end_field]}
+        return {"missing_slots": [date_field, start_field], "end_turn": True}
 
     # BUG FIX: during reschedule, the old event is still on the calendar,
     # so any time slot near it shows as "busy" — the availability check
@@ -1350,21 +1354,21 @@ def availability_check_node(state: GraphState) -> dict:
                 "missing_slots": [],
                 "response": (
                     "Sorry, hamara scheduling system abhi thora issue kar raha hai. "
-                    "Main aapki details save kar rahi hoon aur hamari team aapko "
+                    "Mein ne aap ki request note kar li hai aur hamari team aap ko "
                     "jald hi call karke visit confirm karegi."
                 ),
                 "pending_question": None,
-                "appointment_details": {
-                    **state.get("appointment_details", {}),
-                    "_availability_retry_count": 0,
-                },
+                "appointment_details": {},
+                # Without this the router would carry on and book the slot.
+                "end_turn": True,
             }
 
-        conflicts = ", ".join(result.get("conflicting_events", [])) or "ek doosri booking"
+        # Never name the clashing event: its title holds another client's name
+        # and property.
         reason = (
-            "mein abhi confirm nahi kar saki ke yeh slot free hai"
+            "mein abhi confirm nahi kar saka ke yeh slot free hai"
             if check_failed
-            else f"is waqt {conflicts} ke saath clash ho raha hai"
+            else "yeh waqt pehle se booked hai"
         )
         # Clear the rejected time from appointment_details, not just flag it
         # missing — slot_filling_node only overwrites a field when it's
@@ -1384,9 +1388,10 @@ def availability_check_node(state: GraphState) -> dict:
         return {
             "tool_outputs": tool_outputs,
             "appointment_details": cleared_details,
-            "missing_slots": [start_field, end_field],
+            "missing_slots": [start_field],
             "response": clarifying_response,
             "pending_question": clarifying_response,
+            "end_turn": True,
         }
 
     return {"tool_outputs": tool_outputs, "missing_slots": [], "pending_question": None}
@@ -1395,12 +1400,12 @@ def availability_check_node(state: GraphState) -> dict:
 # ---------------------------------------------------------------
 # HELPERS
 # ---------------------------------------------------------------
-def _log_transcript(state: GraphState, intent: str, raw_query: str, extra: dict = None) -> None:
+def _log_transcript(state: GraphState, intent: str, raw_query: str, answer: str, extra: dict = None) -> None:
     client_id = state.get("user_profile", {}).get("client_id")
     if client_id:
         crm_store.log_call_transcript(
             client_id=client_id, intent=intent, raw_query=raw_query,
-            extracted_criteria=extra or {}, answer=state.get("response", ""),
+            extracted_criteria=extra or {}, answer=answer,
         )
 
 
@@ -1490,6 +1495,10 @@ def route_by_intent(state: GraphState) -> str:
     if intent == "query":
         message = state.get("current_message", "")
         conversation_history = state.get("conversation_history", []) or []
+        # Policy questions first: "rent", "property" etc. are search keywords
+        # too, and used to pull most FAQs into recommendations.
+        if is_faq_question(message):
+            return "rag"
         if _is_property_search(message) or _is_followup_property_query(message, conversation_history):
             return "recommendation"
         return "rag"
@@ -1499,6 +1508,7 @@ def route_by_intent(state: GraphState) -> str:
         "cancel": "slot_filling",
         "seller": "seller",
         "complaint": "complaint",
+        "objection": "objection",
         "goodbye": "goodbye",
         "safety": "safety",
         # A plain "hello" mid-call should NOT hang up. greeting_node only
@@ -1521,7 +1531,7 @@ def route_after_slot_filling(state: GraphState) -> str:
     availability check (cancelling doesn't need a free slot), so it goes
     straight to cancellation_node.
     """
-    if state.get("missing_slots"):
+    if state.get("missing_slots") or state.get("end_turn"):
         return "end_turn"
     intent = state.get("intent")
     if intent in ("book", "reschedule"):
@@ -1532,7 +1542,7 @@ def route_after_slot_filling(state: GraphState) -> str:
 def route_after_availability(state: GraphState) -> str:
     """If the slot wasn't available, stop and return the clarifying
     response — don't call appointment_manager with a conflicting time."""
-    if state.get("missing_slots"):
+    if state.get("missing_slots") or state.get("end_turn"):
         return "end_turn"
     intent = state.get("intent")
     return "booking" if intent == "book" else "reschedule"
@@ -1556,6 +1566,7 @@ def build_graph():
     graph.add_node("cancellation", cancellation_node)
     graph.add_node("seller", seller_node)
     graph.add_node("complaint", complaint_node)
+    graph.add_node("objection", objection_node)
     graph.add_node("safety", safety_node)
     graph.add_node("email", email_node)
     graph.add_node("goodbye", goodbye_node)
@@ -1573,6 +1584,7 @@ def build_graph():
             "goodbye": "goodbye",
             "seller": "seller",
             "complaint": "complaint",
+            "objection": "objection",
             "safety": "safety",
             "greeting_end": "greeting_reply",
         },
@@ -1580,6 +1592,7 @@ def build_graph():
     graph.add_edge("greeting_reply", END)
     graph.add_edge("seller", END)
     graph.add_edge("complaint", END)
+    graph.add_edge("objection", END)
     graph.add_edge("safety", END)
 
     graph.add_conditional_edges(

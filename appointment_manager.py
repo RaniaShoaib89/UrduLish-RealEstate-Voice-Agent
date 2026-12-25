@@ -36,14 +36,17 @@ def _send_email_async(send_fn, **kwargs) -> None:
     booked") only depends on the calendar write succeeding. So: return to
     the caller as soon as the calendar step is done, and let the email
     send in the background. If it fails, that failure is invisible to the
-    live call (as it should be) but is still surfaced via email_res in
-    the appointment log for staff follow-up — see _fire_and_log below.
+    live call (as it should be) but is printed to the server log.
     """
     def _run():
         try:
-            send_fn(**kwargs)
-        except Exception:
-            pass  # best-effort notification; never let this crash a background thread
+            # The send functions report failure by return value, not by raising.
+            result = send_fn(**kwargs)
+            error = None if result.get("success") else result.get("error")
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+        if error:
+            print(f"[email] ERROR: {send_fn.__name__} not delivered: {error}")
     threading.Thread(target=_run, daemon=True).start()
 
 

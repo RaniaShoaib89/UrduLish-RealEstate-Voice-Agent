@@ -19,6 +19,12 @@
       "parameters": {
         "method": "POST",
         "url": "http://127.0.0.1:8000/converse",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-API-Key", "value": "={{ $env.AGENT_API_KEY }}" }
+          ]
+        },
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ { \"client_phone\": $json.body.phone, \"client_name\": $json.body.client_name, \"message\": $json.body.message } }}",
@@ -29,9 +35,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [464, 880],
-      "retryOnFail": true,
-      "maxTries": 3,
-      "waitBetweenTries": 2000
+      "retryOnFail": false
     },
     {
       "parameters": {

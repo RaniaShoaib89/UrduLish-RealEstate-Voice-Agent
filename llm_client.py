@@ -20,13 +20,10 @@ Env vars:
     USE_GROQ         "true"/"1" to use Groq instead of the gateway. Default: false.
     GATEWAY_API_KEY  required when USE_GROQ is false.
     GROQ_API_KEY     required when USE_GROQ is true.
-    GROQ_MODEL       optional, default "llama-3.1-8b-instant".
-                      "llama-3.3-70b-versatile" is the other common Groq
-                      option if a given call needs more quality than
-                      instant gives (e.g. earlier A/B testing found
-                      instant weaker than the gateway's Gemini model on
-                      ambiguous references / gender agreement) — swap
-                      it here via env var, not per-file.
+    GROQ_MODEL       optional, default "openai/gpt-oss-20b". Groq retires
+                      models: the previous default, llama-3.3-70b-versatile,
+                      now returns 404. If every turn fails with
+                      "model_not_found", pick a current one here.
 """
 
 import os
@@ -41,7 +38,7 @@ GATEWAY_BASE_URL = "https://llm.netixsol.com/v1"
 GATEWAY_MODEL = "smart"
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
 
 # Every LLM call in the app should time out and raise instead of hanging
 # forever if the backend is capped/unresponsive — an unbounded client
@@ -65,7 +62,9 @@ else:
     BASE_URL = GATEWAY_BASE_URL
     MODEL = GATEWAY_MODEL
 
-client = OpenAI(base_url=BASE_URL, api_key=_api_key, timeout=LLM_TIMEOUT_SECONDS)
+# max_retries=0: query_agent._call_llm_with_retry does the retrying. The SDK's
+# own retries honour long Retry-After waits, leaving a caller in silence.
+client = OpenAI(base_url=BASE_URL, api_key=_api_key, timeout=LLM_TIMEOUT_SECONDS, max_retries=0)
 
 print(f"[llm_client] using {'Groq (' + MODEL + ')' if USE_GROQ else 'gateway (' + MODEL + ')'} "
       f"at {BASE_URL}, timeout={LLM_TIMEOUT_SECONDS}s")

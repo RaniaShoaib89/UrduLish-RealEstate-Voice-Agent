@@ -23,14 +23,20 @@ interactive test UI) before pointing n8n at it.
 
 import os
 import base64
+import secrets
 import time
+import uuid
 import asyncio
 import logging
 import json as _json
 from fastapi import FastAPI, UploadFile, File, Form, Header, Response, HTTPException, Request
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from pydantic import BaseModel
 from typing import Optional
+from dotenv import load_dotenv, find_dotenv
+
+# Before the project imports: crm.py/crm_store.py read DATABASE_URL on import.
+load_dotenv(find_dotenv())
 
 import crm
 import crm_store
@@ -77,6 +83,35 @@ crm_store.ensure_tables()
 app = FastAPI(title="RealEstate Hub Voice Agent API")
 graph_app = build_graph()
 
+# ---------------------------------------------------------------
+# AUTHENTICATION
+# These endpoints book and cancel real visits and spend paid API credit, and
+# ngrok makes them public. Callers send the key as "X-API-Key: <key>" or
+# "Authorization: Bearer <key>". With no key configured, requests are refused
+# unless ALLOW_UNAUTHENTICATED=true is set explicitly for local development.
+# ---------------------------------------------------------------
+PUBLIC_PATHS = {"/", "/health"}
+
+
+def _auth_error(request: Request) -> Optional[JSONResponse]:
+    if request.url.path in PUBLIC_PATHS:
+        return None
+    expected = os.environ.get("AGENT_API_KEY", "").strip()
+    if not expected:
+        if os.environ.get("ALLOW_UNAUTHENTICATED", "").strip().lower() in ("1", "true", "yes"):
+            return None
+        return JSONResponse(
+            {"detail": "Server has no AGENT_API_KEY configured (or set ALLOW_UNAUTHENTICATED=true for local use)."},
+            status_code=503,
+        )
+    supplied = request.headers.get("x-api-key", "")
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if not supplied and scheme.lower() == "bearer":
+        supplied = token.strip()
+    if secrets.compare_digest(supplied.encode(), expected.encode()):
+        return None
+    return JSONResponse({"detail": "Missing or invalid API key."}, status_code=401)
+
 
 # ---------------------------------------------------------------
 # REQUEST LOGGING MIDDLEWARE
@@ -87,7 +122,7 @@ graph_app = build_graph()
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
     start = time.perf_counter()
-    response = await call_next(request)
+    response = _auth_error(request) or await call_next(request)
     latency_ms = round((time.perf_counter() - start) * 1000, 1)
     log.info(
         "request",
@@ -115,20 +150,21 @@ def health_check():
         _cs.get_session_state("__healthcheck__")
         checks["postgres"] = "ok"
     except Exception as exc:
-        checks["postgres"] = f"error: {exc}"
+        log.error("health: postgres check failed: %s", exc)
+        checks["postgres"] = "error"  # public endpoint: no connection details
     # Graph
     checks["graph"] = "ok" if graph_app else "not loaded"
     # ChromaDB
     try:
-        from retriever import chroma_client
-        chroma_client.heartbeat()
+        from retriever import chroma_client, CHROMA_COLLECTION
+        chroma_client.get_collection(CHROMA_COLLECTION)  # also proves ingest_chroma.py has run
         checks["chromadb"] = "ok"
     except Exception as exc:
-        checks["chromadb"] = f"error: {exc}"
+        log.error("health: chromadb check failed: %s", exc)
+        checks["chromadb"] = "error"
 
     all_ok = all(v == "ok" for v in checks.values())
     status_code = 200 if all_ok else 503
-    from fastapi.responses import JSONResponse
     return JSONResponse({"status": "ok" if all_ok else "degraded", "checks": checks},
                         status_code=status_code)
 
@@ -231,6 +267,7 @@ def book_endpoint(req: BookRequest):
         event_id=result.get("event_id"),
         property_title=req.property_name,
         employee=req.employee_name,
+        employee_email=req.employee_email,
         date=req.date,
         start_time=req.start_time,
         end_time=req.end_time,
@@ -292,12 +329,14 @@ def reschedule_endpoint(req: RescheduleRequest):
         event_id=result.get("event_id", req.event_id),
         property_title=req.property_name,
         employee=req.employee_name,
+        employee_email=req.employee_email,
         date=req.new_date,
         start_time=req.new_start,
         end_time=req.new_end,
         details={"old_date": req.old_date, "old_start": req.old_start, "error": result.get("error")},
     )
     if success:
+        crm_store.cancel_pending_reminders(req.event_id)
         crm_store.create_appointment_reminder(client_id, appt_id, req.new_date)
     else:
         crm_store.create_manual_followup(
@@ -349,6 +388,7 @@ def cancel_endpoint(req: CancelRequest):
         event_id=req.event_id,
         property_title=req.property_name,
         employee=req.employee_name,
+        employee_email=req.employee_email,
         date=req.date,
         start_time=req.start_time,
         end_time=req.end_time,
@@ -356,17 +396,14 @@ def cancel_endpoint(req: CancelRequest):
     )
     # A cancellation never gets an appointment reminder (nothing to confirm).
     # A failed cancellation still needs a human to follow up though.
-    if not success:
+    if success:
+        crm_store.cancel_pending_reminders(req.event_id)
+    else:
         crm_store.create_manual_followup(
             client_id, reason=f"Cancellation failed: {result.get('error')}", appointment_id=appt_id
         )
 
     return result
-
-
-@app.get("/health")
-def health():
-    return {"status": "ok"}
 
 
 # ---------------------------------------------------------------
@@ -392,6 +429,9 @@ class ConverseRequest(BaseModel):
     client_name: Optional[str] = None
     message: str
     vapi_history: list = []
+    # One phone call's id, when the voice platform supplies one. Conversation
+    # state is keyed on this; the client record is keyed on client_phone.
+    session_id: Optional[str] = None
 
 
 class ConverseResponse(BaseModel):
@@ -403,6 +443,7 @@ class ConverseResponse(BaseModel):
 
 class ResetSessionRequest(BaseModel):
     client_phone: str
+    session_id: Optional[str] = None
 
 
 @app.post("/converse/reset")
@@ -415,13 +456,17 @@ def reset_session_endpoint(req: ResetSessionRequest):
     the same test phone number without waiting out the TTL or digging
     into the database directly.
     """
-    crm_store.clear_session_state(req.client_phone)
+    crm_store.clear_session_state(req.session_id or req.client_phone)
     return {"status": "cleared", "client_phone": req.client_phone}
+
+
+GRAPH_FAILURE_TEXT = "Maafi chahta hoon, system mein thora masla aa gaya hai. Kya aap apni baat dobara keh sakte hain?"
 
 
 @app.post("/converse", response_model=ConverseResponse)
 def converse_endpoint(req: ConverseRequest):
-    saved = crm_store.get_session_state(req.client_phone)
+    session_key = req.session_id or req.client_phone
+    saved = crm_store.get_session_state(session_key)
 
     state = {
         "conversation_history": saved.get("conversation_history") or req.vapi_history,
@@ -444,7 +489,13 @@ def converse_endpoint(req: ConverseRequest):
         "listing_details": saved.get("listing_details", {}),
     }
 
-    result = graph_app.invoke(state)
+    try:
+        result = graph_app.invoke(state)
+    except Exception:
+        # An LLM/DB outage must not become dead air. The saved session is left
+        # as it was, so the caller can simply repeat themselves.
+        log.exception("graph failed")
+        return ConverseResponse(response=GRAPH_FAILURE_TEXT, missing_slots=state["missing_slots"])
 
     # BUG FIX: conversation_history was being read everywhere (recommendation_
     # node passes it to generate_grounded_answer for multi-turn phrasing
@@ -458,9 +509,9 @@ def converse_endpoint(req: ConverseRequest):
     result["conversation_history"] = history
 
     if result.get("conversation_ended"):
-        crm_store.clear_session_state(req.client_phone)
+        crm_store.clear_session_state(session_key)
     else:
-        crm_store.save_session_state(req.client_phone, result)
+        crm_store.save_session_state(session_key, result)
 
     return ConverseResponse(
         response=result.get("response", ""),
@@ -583,11 +634,29 @@ async def voice_converse_file_endpoint(
 # The graph runs in a thread executor; SSE keepalive comments
 # are emitted every second so Vapi's timer keeps resetting.
 # ---------------------------------------------------------------
+def _vapi_identity(body: dict, headers) -> tuple[str, str, Optional[str]]:
+    """
+    (session_id, caller_phone, caller_name) for a Vapi request.
+
+    The customer object is accepted both at the top level and inside "call".
+    Browser test calls have no phone number, so they get a "web-call:" marker
+    instead of a call id posing as a number staff could ring back.
+    """
+    call = body.get("call") or {}
+    customer = body.get("customer") or call.get("customer") or {}
+    session_id = call.get("id") or headers.get("x-vapi-call-id") or headers.get("x-vapi-call-sid")
+    phone = customer.get("number") or headers.get("x-vapi-caller-phone-number")
+    if not session_id:
+        session_id = phone or f"vapi_{uuid.uuid4().hex}"
+        if not phone:
+            log.warning("vapi request has neither a call id nor a phone number; its turns cannot be linked")
+    name = customer.get("name") or headers.get("x-vapi-caller-name")
+    return session_id, phone or f"web-call:{session_id}", name
+
+
 @app.post("/chat/completions")
 async def chat_completions_endpoint(request: Request):
     body = await request.json()
-    print(f"[vapi-body-keys] top-level keys: {list(body.keys())}")
-    print(f"[vapi-body-call] call field: {body.get('call')}")
     messages = body.get("messages", [])
 
     user_messages = [m for m in messages if m.get("role") == "user"]
@@ -595,14 +664,8 @@ async def chat_completions_endpoint(request: Request):
     if not latest_user_message:
         latest_user_message = "Hello"
 
-    call_id = request.headers.get("x-vapi-call-id") or request.headers.get("x-vapi-call-sid") or f"vapi_{int(time.time())}"
-    caller_phone = (
-        body.get("call", {}).get("id")
-        or request.headers.get("x-vapi-caller-phone-number")
-        or call_id
-    )
-    caller_name = request.headers.get("x-vapi-caller-name") or "Vapi Caller"
-    print(f"[chat/completions] Handling request for {call_id} (phone={caller_phone}): {latest_user_message}")
+    call_id, caller_phone, caller_name = _vapi_identity(body, request.headers)
+    log.info("chat/completions turn", extra={"call_id": call_id})
 
     # Seed conversation_history from Vapi's messages array as a fallback for
     # the first turn (before the session store has anything). From turn 2
@@ -618,6 +681,7 @@ async def chat_completions_endpoint(request: Request):
         client_name=caller_name,
         message=latest_user_message,
         vapi_history=vapi_history,
+        session_id=call_id,
     )
 
     is_stream = body.get("stream", False)
@@ -625,7 +689,6 @@ async def chat_completions_endpoint(request: Request):
     if is_stream:
         from fastapi.responses import StreamingResponse
         import json
-        import concurrent.futures
 
         async def event_generator():
             # Run the blocking graph in a thread so this coroutine
@@ -636,19 +699,18 @@ async def chat_completions_endpoint(request: Request):
 
             # Emit SSE keepalive comments every second while we wait.
             # Vapi ignores ": keepalive" lines but they reset its idle timer.
+            # asyncio.wait returns the moment the reply is ready, rather than
+            # at the next one-second tick.
             while not future.done():
                 yield ": keepalive\n\n"
-                await asyncio.sleep(1)
+                await asyncio.wait({future}, timeout=1)
 
             try:
                 conv_resp = await future
                 response_text = conv_resp.response
             except Exception as e:
-                print(f"[chat/completions] ERROR: {e}")
-                response_text = f"Maafi, meri taraf se ek masla aa gaya: {type(e).__name__}. Thori der baad dobara try karein."
-                print(f"[chat/completions] GRAPH ERROR DETAIL: {e}")
-
-            print(f"[chat/completions] Graph response: {response_text}")
+                log.error("chat/completions failed: %s: %s", type(e).__name__, e)
+                response_text = GRAPH_FAILURE_TEXT
 
             # Stream the response word-by-word
             words = response_text.split(" ")
@@ -683,10 +745,8 @@ async def chat_completions_endpoint(request: Request):
         conv_resp = converse_endpoint(converse_req)
         response_text = conv_resp.response
     except Exception as e:
-        print(f"[chat/completions] ERROR (non-stream): {type(e).__name__}: {e}")
-        response_text = "Maafi, meri taraf se ek masla aa gaya. Thori der baad dobara try karein."
-
-    print(f"[chat/completions] Graph response: {response_text}")
+        log.error("chat/completions failed: %s: %s", type(e).__name__, e)
+        response_text = GRAPH_FAILURE_TEXT
 
     return {
         "id": f"chatcmpl-{call_id}",

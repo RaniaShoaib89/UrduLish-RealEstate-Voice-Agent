@@ -386,6 +386,10 @@
                     <label>Caller Name</label>
                     <input type="text" id="clientName" value="Rania" placeholder="Caller name...">
                 </div>
+                <div class="form-control">
+                    <label>API Key</label>
+                    <input type="password" id="apiKey" placeholder="AGENT_API_KEY" autocomplete="off">
+                </div>
             </div>
 
             <div class="chat-container" id="chatBox">
@@ -456,6 +460,15 @@
         const intentTags = document.getElementById('intentTags');
         const slotTags = document.getElementById('slotTags');
 
+        // Kept for this browser tab only.
+        const apiKeyInput = document.getElementById('apiKey');
+        apiKeyInput.value = sessionStorage.getItem('agentApiKey') || '';
+        apiKeyInput.addEventListener('input', () => sessionStorage.setItem('agentApiKey', apiKeyInput.value));
+
+        function requestHeaders() {
+            return { 'Content-Type': 'application/json', 'X-API-Key': apiKeyInput.value };
+        }
+
         micBtn.addEventListener('click', toggleRecording);
 
         async function toggleRecording() {
@@ -500,7 +513,7 @@
                 try {
                     const response = await fetch('/voice_converse', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: requestHeaders(),
                         body: JSON.stringify({
                             client_phone: phone,
                             client_name: name,
@@ -550,7 +563,7 @@
             try {
                 const response = await fetch('/converse', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: requestHeaders(),
                     body: JSON.stringify({ client_phone: phone, client_name: name, message: message })
                 });
 
@@ -565,30 +578,37 @@
             }
         }
 
+        function makeElement(tag, className, text = '') {
+            const el = document.createElement(tag);
+            el.className = className;
+            el.textContent = text;
+            return el;
+        }
+
         function appendMessage(sender, text, meta) {
             const msgDiv = document.createElement('div');
             msgDiv.className = `message ${sender}`;
 
-            const avatarText = sender === 'user' ? 'U' : 'A';
-            msgDiv.innerHTML = `
-                <div class="avatar">${avatarText}</div>
-                <div class="msg-bubble">
-                    ${text}
-                    <div class="msg-meta"><span>${meta}</span></div>
-                </div>
-            `;
+            // textContent, never innerHTML: transcripts and replies are untrusted.
+            const avatar = makeElement('div', 'avatar', sender === 'user' ? 'U' : 'A');
+            const bubble = makeElement('div', 'msg-bubble', text);
+            const metaDiv = makeElement('div', 'msg-meta');
+            metaDiv.appendChild(makeElement('span', '', meta));
+            bubble.appendChild(metaDiv);
+            msgDiv.append(avatar, bubble);
             chatBox.appendChild(msgDiv);
             chatBox.scrollTop = chatBox.scrollHeight;
         }
 
         function updateIntelligence(data) {
             if (data.intent) {
-                intentTags.innerHTML = `<span class="tag intent">${data.intent}</span>`;
+                intentTags.replaceChildren(makeElement('span', 'tag intent', data.intent));
             }
             if (data.missing_slots) {
-                slotTags.innerHTML = data.missing_slots.length > 0 
-                    ? data.missing_slots.map(s => `<span class="tag">Missing: ${s}</span>`).join('')
-                    : `<span class="tag">All slots collected</span>`;
+                const labels = data.missing_slots.length > 0
+                    ? data.missing_slots.map(s => `Missing: ${s}`)
+                    : ['All slots collected'];
+                slotTags.replaceChildren(...labels.map(label => makeElement('span', 'tag', label)));
             }
         }
     </script>

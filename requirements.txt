@@ -4,8 +4,11 @@ langgraph
 langchain==0.3.27
 langchain-openai==0.3.28
 langchain-core==0.3.72
+openai
+requests
 python-dotenv
-sqlalchemy
+# 2.1 switched the default postgresql:// driver to psycopg 3; this project uses psycopg2
+sqlalchemy>=2.0,<2.1
 psycopg2-binary
 pydantic
 chromadb==0.5.3

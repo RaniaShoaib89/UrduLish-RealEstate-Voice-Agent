@@ -25,7 +25,8 @@ Run this file directly once to create the tables:
 
 import json
 import os
-from datetime import datetime, timedelta
+import re
+from datetime import datetime, timedelta, timezone
 from sqlalchemy import create_engine, text
 
 DATABASE_URL = os.getenv(
@@ -33,6 +34,29 @@ DATABASE_URL = os.getenv(
     "postgresql://rania:mm1234@localhost:5432/realestate_agent",  # local fallback
 )
 engine = create_engine(DATABASE_URL)
+
+# Pakistan has no daylight saving, so a fixed offset is exact and avoids
+# depending on the host/container timezone (Docker runs in UTC).
+PKT = timezone(timedelta(hours=5))
+
+
+def _today_pkt() -> str:
+    return datetime.now(PKT).date().isoformat()
+
+
+# A booking is "active" when the newest non-failed row for its event_id is
+# booked/rescheduled and the visit has not passed. appointment_history is
+# append-only: a cancel or reschedule adds a row and leaves the old 'booked'
+# row in place, so filtering on status alone keeps matching cancelled visits.
+_ACTIVE_APPOINTMENT_CLAUSES = [
+    "client_id = :client_id",
+    "status IN ('booked', 'rescheduled')",
+    "event_id IS NOT NULL",
+    "date >= :today",
+    """id = (SELECT MAX(newer.id) FROM appointment_history newer
+             WHERE newer.event_id = appointment_history.event_id
+               AND newer.status <> 'failed')""",
+]
 
 CREATE_TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS clients (
@@ -93,7 +117,7 @@ CREATE TABLE IF NOT EXISTS property_listings (
     created_at TIMESTAMP NOT NULL DEFAULT now(),
     area TEXT NOT NULL,
     property_type TEXT NOT NULL,
-    bedrooms INTEGER NOT NULL,
+    bedrooms INTEGER,                  -- NULL for plots/shops/offices
     expected_price TEXT NOT NULL,      -- kept as text, same as appointment_history.date/time,
                                         -- since sellers say "2 crore" not a clean number
     status TEXT NOT NULL DEFAULT 'draft',  -- 'draft' | 'published' | 'rejected'
@@ -115,6 +139,10 @@ def ensure_tables():
         # column onto an already-existing table, so add it explicitly.
         conn.execute(text(
             "ALTER TABLE appointment_history ADD COLUMN IF NOT EXISTS employee_email TEXT"
+        ))
+        # Migration: plots/shops/offices have no bedrooms.
+        conn.execute(text(
+            "ALTER TABLE property_listings ALTER COLUMN bedrooms DROP NOT NULL"
         ))
 
 
@@ -257,19 +285,10 @@ def get_appointment_by_client_details(
     ambiguous.
     """
     with engine.begin() as conn:
-        # BUG FIX: no status filter meant this could match a leftover
-        # 'failed' attempt (booking_node/reschedule_node/cancellation_node
-        # all log a row with status='failed' and event_id=NULL whenever the
-        # calendar step itself fails) or an already-'cancelled' appointment.
-        # Either one flows straight into cancel_appointment() with a NULL
-        # event_id, which is exactly what produced the raw
-        # "TypeError: Missing required parameter eventId" — this client
-        # never actually had a live, active booking to resolve against.
-        # get_latest_appointment_for_client() already got this right
-        # (status IN ('booked','rescheduled')); this function needs the
-        # same filter for the same reason.
-        clauses = ["client_id = :client_id", "status IN ('booked', 'rescheduled')"]
-        params = {"client_id": client_id}
+        # Only live bookings: failed attempts have no event_id, and cancelled
+        # or superseded rows must never be resolved again.
+        clauses = list(_ACTIVE_APPOINTMENT_CLAUSES)
+        params = {"client_id": client_id, "today": _today_pkt()}
 
         if date:
             clauses.append("date = :date")
@@ -298,14 +317,16 @@ def get_appointment_by_client_details(
         def normalize(value: str) -> str:
             if not value:
                 return ""
-            lowered = value.lower()
-            for token in ["appointment", "rental", "booking", "visit", "the", "a", "an"]:
-                lowered = lowered.replace(token, " ")
-            return " ".join(lowered.split())
+            # Whole words only: a plain str.replace("a", " ") turned
+            # "dha phase 6" into "dh ph se 6".
+            lowered = re.sub(
+                r"\b(appointment|rental|booking|visit|the|a|an|wali|wala|property)\b", " ", value.lower()
+            )
+            return " ".join(re.findall(r"\w+", lowered))
 
         wanted = normalize(property_title)
         if wanted:
-            wanted_tokens = {token for token in wanted.split() if len(token) > 2}
+            wanted_tokens = {token for token in wanted.split() if len(token) > 2 or token.isdigit()}
 
             def score(row: dict) -> tuple[int, int]:
                 title = normalize(row["property_title"])
@@ -316,6 +337,9 @@ def get_appointment_by_client_details(
 
             best = max(rows, key=score)
             best_score, _ = score(best)
+            tied = [row for row in rows if score(row)[0] == best_score]
+            if best_score > 0 and len(tied) > 1:
+                return None  # two equally good matches: ask, don't guess
             if best_score > 0:
                 return {
                     "event_id": best["event_id"],
@@ -354,38 +378,46 @@ def get_appointment_by_client_details(
         return None
 
 
-def get_latest_appointment_for_client(client_id: int) -> dict:
-    """Returns the most recent non-failed appointment for a client.
-
-    Used as a last-resort cancel fallback when the caller refers to
-    "the one I just booked" or similar wording instead of repeating the
-    booking details.
-    """
+def get_active_appointments(client_id: int) -> list[dict]:
+    """Every live, upcoming booking for a client, soonest first."""
+    where_clause = " AND ".join(_ACTIVE_APPOINTMENT_CLAUSES)
     with engine.begin() as conn:
-        row = conn.execute(
-            text("""
+        rows = conn.execute(
+            text(f"""
                 SELECT event_id, property_title, employee, employee_email, date, start_time, end_time, status
                 FROM appointment_history
-                WHERE client_id = :client_id AND status IN ('booked', 'rescheduled')
-                ORDER BY id DESC
-                LIMIT 1
+                WHERE {where_clause}
+                ORDER BY date, start_time
             """),
-            {"client_id": client_id},
-        ).mappings().fetchone()
+            {"client_id": client_id, "today": _today_pkt()},
+        ).mappings().all()
+        return [dict(row) for row in rows]
 
-        if not row:
-            return None
 
-        return {
-            "event_id": row["event_id"],
-            "property_title": row["property_title"],
-            "employee": row["employee"],
-            "employee_email": row["employee_email"],
-            "date": row["date"],
-            "start_time": row["start_time"],
-            "end_time": row["end_time"],
-            "status": row["status"],
-        }
+def get_latest_appointment_for_client(client_id: int) -> dict:
+    """Returns the client's active booking, but only if they have exactly one.
+
+    Used when the caller refers to "meri booking" without details. With
+    several live bookings there is no safe guess, so this returns None and
+    slot_filling_node asks which one they mean.
+    """
+    active = get_active_appointments(client_id)
+    return active[0] if len(active) == 1 else None
+
+
+def cancel_pending_reminders(event_id: str) -> None:
+    """Drops confirmation reminders for a visit that was cancelled or moved."""
+    if not event_id:
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+                UPDATE follow_up_reminders SET status = 'cancelled'
+                WHERE status = 'pending' AND reminder_type = 'appointment_confirmation'
+                  AND appointment_id IN (SELECT id FROM appointment_history WHERE event_id = :event_id)
+            """),
+            {"event_id": event_id},
+        )
 
 
 def log_appointment(

@@ -67,11 +67,30 @@ services:
       retries: 5
     restart: unless-stopped
 
+  # ---- Knowledge base ingest (runs once, then exits) --------------
+  # A new chromadb volume is empty; without this every FAQ lookup fails.
+  ingest:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: realestate-agent:local
+    command: python ingest_chroma.py
+    environment:
+      CHROMA_HOST: chromadb
+      CHROMA_PORT: "8000"
+      CHROMA_MODE: http
+    depends_on:
+      chromadb:
+        condition: service_healthy
+    restart: "no"
+
   # ---- Voice Agent (FastAPI) -------------------------------------
+  # Needs AGENT_API_KEY in .env: every route except / and /health requires it.
   agent:
     build:
       context: .
       dockerfile: Dockerfile
+    image: realestate-agent:local
     container_name: realestate-agent
     env_file:
       - .env
@@ -94,8 +113,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      chromadb:
-        condition: service_healthy
+      ingest:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
       interval: 30s

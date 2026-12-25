@@ -15,8 +15,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
+# The extra index supplies CPU-only PyTorch. The default Linux build also pulls
+# in several GB of NVIDIA libraries that this app never uses.
 RUN pip install --upgrade pip \
-    && pip install --prefix=/install --no-cache-dir -r requirements.txt
+    && pip install --prefix=/install --no-cache-dir \
+       --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
 
 
 # ---- Stage 2: runtime ----
